@@ -524,6 +524,39 @@ func TestProvenanceRecognitionBoundaries(t *testing.T) {
 	}
 }
 
+func TestRenderConfigurationGroupsFindings(t *testing.T) {
+	findings, err := CheckConfiguration([]byte(`jobs:
+  build:
+    steps:
+      - run: make
+      - run: make test
+      - uses: "shell step 9"
+  ship:
+    steps:
+      - uses: docker/build-push-action@v6
+        with:
+          push: true
+`), ".github/workflows/ci.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, _ := RenderConfiguration(findings, strings.Repeat("a", 40))
+	const unexpanded = "script or action is not expanded"
+	missing := strings.Index(text, "  missing .github/workflows/ci.yml: recognized")
+	review := strings.Index(text, "  review .github/workflows/ci.yml: "+unexpanded)
+	if missing < 0 || review < missing || strings.Count(text, unexpanded) != 1 {
+		t.Fatalf("findings not grouped with missing first:\n%s", text)
+	}
+	for _, line := range []string{
+		"      job ship: docker/build-push-action@v6\n",
+		"      job build: shell step 9, shell steps 1, 2\n",
+	} {
+		if !strings.Contains(text, line) {
+			t.Errorf("missing %q from:\n%s", line, text)
+		}
+	}
+}
+
 func TestRenderConfigurationEscapesRepositoryControlledText(t *testing.T) {
 	findings := []ConfigurationFinding{{
 		Workflow:  ".github/workflows/\x1b]8;;https://example.invalid\x07x.yml",

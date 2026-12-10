@@ -3,6 +3,7 @@ package provenance
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -11,6 +12,8 @@ import (
 // ConfigurationFinding concerns source configuration, never a published digest.
 type ConfigurationFinding struct {
 	Workflow, Job, Publisher, State, Detail string
+	// ShellStep is the 1-based index of an unexpanded shell step, or 0 for other publishers.
+	ShellStep int
 }
 
 // AttestationConfiguration recognizes provenance adoption, not complete coverage.
@@ -178,7 +181,8 @@ func stepConfiguration(s step, index int) (ConfigurationFinding, bool) {
 	}
 	finding := ConfigurationFinding{Publisher: s.Uses, State: StateReview}
 	if finding.Publisher == "" {
-		finding.Publisher = fmt.Sprintf("shell step %d", index+1)
+		finding.ShellStep = index + 1
+		finding.Publisher = fmt.Sprintf("%s %d", shellStepLabel, finding.ShellStep)
 	}
 	if dockerBuildPush(s) {
 		switch dockerRegistryPush(s.With) {
@@ -279,6 +283,12 @@ func nonPublishingAction(uses string) bool {
 	return false
 }
 
+// shellStepLabel prefixes the publisher of an unexpanded shell step, followed by its 1-based index.
+const shellStepLabel = "shell step"
+
+// stateOrder lists actionable findings first.
+var stateOrder = []string{StateMissing, StateReview, StateAdopted}
+
 // RenderConfiguration reports whether any recognized publisher is missing
 // provenance. Review findings are informational and do not count.
 func RenderConfiguration(findings []ConfigurationFinding, sha string) (string, bool) {
@@ -287,9 +297,10 @@ func RenderConfiguration(findings []ConfigurationFinding, sha string) (string, b
 	out.WriteString("Static source inspection only; no Actions runs or registries queried, no artifact signatures verified. Other branches and historical releases are outside coverage.\n")
 	states := make(map[string]int)
 	for _, f := range findings {
-		fmt.Fprintf(&out, "  %s %s job %s [%s]: %s\n", displayField(f.State), displayField(f.Workflow),
-			displayField(f.Job), displayField(f.Publisher), displayField(f.Detail))
 		states[f.State]++
+	}
+	for _, group := range groupFindings(findings) {
+		writeFindingGroup(&out, group)
 	}
 	if len(findings) == 0 {
 		out.WriteString("  No recognized distribution publishers found; this is not proof that this repository publishes nothing.\n")
@@ -304,6 +315,65 @@ func RenderConfiguration(findings []ConfigurationFinding, sha string) (string, b
 			"To verify an attested artifact, use gh attestation verify.\n")
 	}
 	return out.String(), missing
+}
+
+// findingGroup shares one state, workflow and detail across its jobs' publishers.
+type findingGroup struct {
+	state, workflow, detail string
+	jobs                    []string
+	publishers              map[string][]ConfigurationFinding
+}
+
+// groupFindings keeps first-seen order within each state, listing states in stateOrder.
+func groupFindings(findings []ConfigurationFinding) []*findingGroup {
+	var groups []*findingGroup
+	for _, state := range stateOrder {
+		index := make(map[[2]string]*findingGroup)
+		for _, f := range findings {
+			if f.State != state {
+				continue
+			}
+			key := [2]string{f.Workflow, f.Detail}
+			group, ok := index[key]
+			if !ok {
+				group = &findingGroup{state: f.State, workflow: f.Workflow, detail: f.Detail, publishers: make(map[string][]ConfigurationFinding)}
+				index[key] = group
+				groups = append(groups, group)
+			}
+			if _, seen := group.publishers[f.Job]; !seen {
+				group.jobs = append(group.jobs, f.Job)
+			}
+			group.publishers[f.Job] = append(group.publishers[f.Job], f)
+		}
+	}
+	return groups
+}
+
+func writeFindingGroup(out *strings.Builder, group *findingGroup) {
+	fmt.Fprintf(out, "  %s %s: %s\n", displayField(group.state), displayField(group.workflow), displayField(group.detail))
+	for _, job := range group.jobs {
+		fmt.Fprintf(out, "      job %s: %s\n", displayField(job), publisherList(group.publishers[job]))
+	}
+}
+
+// publisherList collapses a job's shell steps into one "shell steps 3, 4" entry.
+func publisherList(findings []ConfigurationFinding) string {
+	var named, steps []string
+	for _, f := range findings {
+		if f.ShellStep > 0 {
+			steps = append(steps, strconv.Itoa(f.ShellStep))
+			continue
+		}
+		named = append(named, displayField(f.Publisher))
+	}
+	switch len(steps) {
+	case 0:
+	case 1:
+		named = append(named, shellStepLabel+" "+steps[0])
+	default:
+		named = append(named, shellStepLabel+"s "+strings.Join(steps, ", "))
+	}
+	return strings.Join(named, ", ")
 }
 
 // Adopted reports whether the findings record provenance adoption.
